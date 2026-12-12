@@ -167,6 +167,9 @@ async function handleReady(res, hash, url) {
   }
   const index = pickIndex(torrent, idx, id);
   selectOnly(torrent, index);
+  // A commit is a promise: the player is about to ask for this hash, so it is
+  // protected from the next commit even before the first range arrives.
+  lastServed.set(key, Date.now());
   const file = torrent.files[index];
   const sampleAt = Date.now();
   let speedSum = 0;
