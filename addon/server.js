@@ -14,7 +14,9 @@ const os = require('os');
 const { URL } = require('url');
 
 const PORT = Number(process.env.PORT || 3819);
-const PUBLIC = process.env.PUBLIC_URL || 'http://192.168.86.49:3819';
+// PUBLIC_URL must be an address the player can reach (a LAN IP when the player
+// is another device). Absent that, fall back to loopback and the local port.
+const PUBLIC = process.env.PUBLIC_URL || `http://127.0.0.1:${PORT}`;
 const HUB = process.env.HUB_URL || '';           // .../manifest.json
 const STREAMING = (process.env.STREAMING_URL || 'http://127.0.0.1:11470').replace(/\/$/, '');
 // Public trackers. Torrentio often hands over a bare infohash with no

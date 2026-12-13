@@ -13,12 +13,20 @@ import sys
 import time
 import urllib.request
 
-API = "https://api.strem.io/api/"
-DEFAULT_KEY_FILE = os.path.expanduser("~/.local/state/stremio-auth.key")
-DEFAULT_BACKUP = os.path.expanduser("~/.local/state/stremio-collection-backup.json")
-LOCAL_FALLBACKS = [
-    "http://127.0.0.1:11470/local-addon/manifest.json",
-    "http://192.168.86.37:11470/local-addon/manifest.json",
+API = os.environ.get("AIOSTREM_STREMIO_API", "https://api.strem.io/api/")
+STATE_DIR = os.environ.get("AIOSTREM_STATE_DIR", os.path.expanduser("~/.local/state"))
+DEFAULT_KEY_FILE = os.path.join(STATE_DIR, "stremio-auth.key")
+DEFAULT_BACKUP = os.path.join(STATE_DIR, "stremio-collection-backup.json")
+# Where the streaming engine is reachable. AIOSTREM_STREAMING_URL is this box
+# or the primary host (whichever serves :11470); extra candidates can be listed
+# comma-separated in AIOSTREM_STREAMING_FALLBACKS. AIOSTREM_LOCAL_URL is the
+# addon itself.
+STREAMING_URL = os.environ.get("AIOSTREM_STREAMING_URL", "http://127.0.0.1:11470").rstrip("/")
+LOCAL_URL = os.environ.get("AIOSTREM_LOCAL_URL", "http://127.0.0.1:3819").rstrip("/")
+LOCAL_FALLBACKS = [STREAMING_URL + "/local-addon/manifest.json"] + [
+    u.strip().rstrip("/") + "/local-addon/manifest.json"
+    for u in os.environ.get("AIOSTREM_STREAMING_FALLBACKS", "").split(",")
+    if u.strip()
 ]
 
 
@@ -34,7 +42,7 @@ def post(method, body):
 
 def fetch_manifest(url, stable_url):
     cands = []
-    if "127.0.0.1:11470/local-addon/manifest.json" in url:
+    if STREAMING_URL + "/local-addon/manifest.json" in url:
         cands.extend(LOCAL_FALLBACKS)
     if url == stable_url:
         cands.extend(["http://127.0.0.1:3819/manifest.json", stable_url])
