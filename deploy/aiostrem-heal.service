@@ -1,10 +1,12 @@
 [Unit]
-Description=Restores mastercrust's addon and its address when it comes back
+Description=Restores the primary host's addon and its address when it comes back
 After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/home/roni-saguey/.local/bin/aiostrem-heal.sh
+# The scripts install per-user under ~/.local/bin; adjust if yours live
+# elsewhere. Settings come from ~/.config/aiostrem/env (see README).
+ExecStart=%h/.local/bin/aiostrem-heal.sh
 Restart=always
 RestartSec=30
 
