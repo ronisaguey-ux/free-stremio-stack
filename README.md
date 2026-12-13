@@ -135,16 +135,39 @@ release played.
 
 ## Configuration
 
+Settings live in the environment. `.env.example` lists every key with its
+default — copy it to `~/.config/aiostrem/env`, which the deploy scripts source
+(`AIOSTREM_ENV_FILE` points at another file). Nothing in this repo contains a
+host address or credential of its own.
+
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `HUB_URL` | — | AIOStreams manifest URL (the backend) |
-| `PUBLIC_URL` | — | Address players use to reach the addon |
+| `PUBLIC_URL` | `http://127.0.0.1:$PORT` | Address players use to reach the addon |
 | `STREAMING_URL` | `http://127.0.0.1:11470` | Streaming server. **LAN address** if any player is remote — `127.0.0.1` on a TV means the TV |
 | `PORT` | `3819` | Listen port |
-| `PROBE_MS` | `2500` | Direct-link probe timeout |
-| `WANT` | `12` | Candidates kept for the fallback walk |
+| `PROBE_MS` | `1800` | Direct-link probe timeout |
+| `WANT` | `40` | Candidates kept for the fallback walk |
 | `MIN_SEEDERS` | `3` | Below this, a torrent drops under every well-seeded source |
 | `LIVE_WINDOW_MS` | `20000` | How long `/play` waits for a candidate to report peers |
+
+Deploy-side keys (same file):
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `AIOSTREM_MASTER_IP` | — | Primary host the heal loop fails over to |
+| `AIOSTREM_SSH_KEY` | `$HOME/.ssh/id_ed25519` | Key with root access to the primary |
+| `AIOSTREM_HUB_SUFFIX` | — | Per-install `3817/stremio/<uuid>/<token>/manifest.json` |
+| `AIOSTREM_HEAL_INTERVAL` | `20` | Seconds between health checks |
+| `AIOSTREM_HOME_SERVER` | `$HOME/.local/share/aiostrem/server.js` | Copy of the addon pushed to the primary |
+| `AIOSTREM_STATE_DIR` | `$HOME/.local/state` | Logs and tunnel URL |
+| `AIOSTREM_CLOUDFLARED` | `/usr/bin/cloudflared` | cloudflared binary |
+| `AIOSTREM_TV_ADDR` | — | adb address of the Fire TV (`host:5555`) |
+| `AIOSTREM_LOCAL_URL` | `http://127.0.0.1:3819` | The addon as reached locally |
+| `AIOSTREM_TV_POLL_INTERVAL` | `120` | Seconds between tunnel checks |
+| `AIOSTREM_TV_TAP` | `1050 757` | Install-button coordinates on the addon sheet |
+| `AIOSTREM_STREAMING_URL` | `http://127.0.0.1:11470` | Engine the collection guard repairs URLs against |
+| `AIOSTREM_STREAMING_FALLBACKS` | — | Extra engines to try, comma-separated |
 
 ## Endpoints
 
