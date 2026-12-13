@@ -2,13 +2,22 @@
 # Self-healing coordinator for AIOStream across mastercrust (primary) and laptop (failover).
 set -u
 
-HOME_SERVER=/home/roni-saguey/.local/share/aiostrem/server.js
+# All host paths and addresses are overridable; the values after :- are the
+# defaults this stack ships with. AIOSTREM_HUB_SUFFIX has no working default:
+# it is the per-install hub path from the AIOStreams configure page
+# (3817/stremio/<uuid>/<token>/manifest.json), so it is read from
+# ${AIOSTREM_ENV_FILE:-$HOME/.config/aiostrem/env} or the environment.
+ENV_FILE="${AIOSTREM_ENV_FILE:-$HOME/.config/aiostrem/env}"
+[ -r "$ENV_FILE" ] && . "$ENV_FILE"
+
+HOME_SERVER="${AIOSTREM_HOME_SERVER:-$HOME/.local/share/aiostrem/server.js}"
 REMOTE_IP="${AIOSTREM_MASTER_IP:-192.168.86.37}"
-REMOTE_KEY="${AIOSTREM_SSH_KEY:-/home/roni-saguey/.ssh/server_ed25519}"
-REMOTE_HUB_CONF=/etc/systemd/system/aiostrem.service.d/hub.conf
-HUB_SUFFIX="${AIOSTREM_HUB_SUFFIX:-3817/stremio/1594c4ff-bfb7-4b79-a831-13e495c9e7a9/eyJpIjoiRmUvN0ErN09wU2ZZYXY0MTZybFl1UT09IiwiZSI6IkF1cHc2czU5T1BibXNRUEJIQ2NiN3QxTzdWL2RTUzJ4dk9rSnVwbEdWbzQ9IiwidCI6ImEifQ/manifest.json}"
-LOG=/home/roni-saguey/.local/state/aiostrem-heal.log
-GUARD=/home/roni-saguey/.local/bin/aiostrem-collection-guard.py
+REMOTE_KEY="${AIOSTREM_SSH_KEY:-$HOME/.ssh/id_ed25519}"
+REMOTE_HUB_CONF="${AIOSTREM_REMOTE_HUB_CONF:-/etc/systemd/system/aiostrem.service.d/hub.conf}"
+HUB_SUFFIX="${AIOSTREM_HUB_SUFFIX:-3817/stremio/CHANGE-ME-uuid/CHANGE-ME-token/manifest.json}"
+LOG="${AIOSTREM_HEAL_LOG:-$HOME/.local/state/aiostrem-heal.log}"
+GUARD="${AIOSTREM_GUARD:-$HOME/.local/bin/aiostrem-collection-guard.py}"
+HEAL_INTERVAL="${AIOSTREM_HEAL_INTERVAL:-20}"
 SSH=(ssh -i "$REMOTE_KEY" -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no "root@$REMOTE_IP")
 SCP=(scp -q -i "$REMOTE_KEY" -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no)
 
@@ -132,5 +141,5 @@ fi
 log "aiostrem-heal started (master=$REMOTE_IP)"
 while true; do
   run_once
-  sleep 20
+  sleep "$HEAL_INTERVAL"
 done
