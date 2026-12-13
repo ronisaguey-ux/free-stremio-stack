@@ -9,13 +9,19 @@
 # pushes the new manifest link to the TV over adb and presses Install.
 set -u
 
-STATE=/home/roni-saguey/.local/state
-URL_FILE=$STATE/aiostrem-tunnel.url
-LOG=$STATE/aiostrem-tunnel.log
-TV_LOG=$STATE/aiostrem-tv.log
-CF=/usr/bin/cloudflared
-TV=192.168.86.50:5555
-LOCAL=http://127.0.0.1:3819
+# Every path, address and interval is overridable from the environment; the
+# values after :- are this stack's defaults.
+STATE="${AIOSTREM_STATE_DIR:-$HOME/.local/state}"
+URL_FILE="${AIOSTREM_TUNNEL_URL_FILE:-$STATE/aiostrem-tunnel.url}"
+LOG="${AIOSTREM_TUNNEL_LOG:-$STATE/aiostrem-tunnel.log}"
+TV_LOG="${AIOSTREM_TV_LOG:-$STATE/aiostrem-tv.log}"
+CF="${AIOSTREM_CLOUDFLARED:-/usr/bin/cloudflared}"
+TV="${AIOSTREM_TV_ADDR:-192.168.86.50:5555}"
+LOCAL="${AIOSTREM_LOCAL_URL:-http://127.0.0.1:3819}"
+TV_TAP="${AIOSTREM_TV_TAP:-1050 757}"     # Install button on the addon sheet
+TV_INSTALL_DELAY="${AIOSTREM_TV_INSTALL_DELAY:-6}"
+TV_POLL_INTERVAL="${AIOSTREM_TV_POLL_INTERVAL:-120}"
+TV_RETRY_INTERVAL="${AIOSTREM_TV_RETRY_INTERVAL:-15}"
 
 log() { printf '%s %s\n' "$(date -Is)" "$*" >> "$TV_LOG"; }
 
@@ -24,7 +30,7 @@ tunnel_alive() { pgrep -f "cloudflared tunnel --url $LOCAL" | grep -qv "^$$\$"; 
 while true; do
   if ! curl -fsS -m 5 "$LOCAL/manifest.json" >/dev/null 2>&1; then
     log "local addon on 3819 is not answering, waiting"
-    sleep 15
+    sleep "$TV_RETRY_INTERVAL"
     continue
   fi
   if ! tunnel_alive; then
@@ -40,7 +46,7 @@ while true; do
   done
   if [ -z "$url" ] || ! curl -fsS -m 10 "$url/manifest.json" >/dev/null 2>&1; then
     log "tunnel has no working url yet"
-    sleep 15
+    sleep "$TV_RETRY_INTERVAL"
     continue
   fi
   if [ "$url" != "$(cat "$URL_FILE" 2>/dev/null)" ]; then
@@ -50,10 +56,10 @@ while true; do
     # The install sheet opens with Install focused; the tap is the same press a
     # person makes. If the sheet is not there the tap lands on the addon page,
     # which changes nothing.
-    sleep 6
-    adb -s "$TV" shell input tap 1050 757 >/dev/null 2>&1
+    sleep "$TV_INSTALL_DELAY"
+    adb -s "$TV" shell input tap $TV_TAP >/dev/null 2>&1
     printf '%s\n' "$url" > "$URL_FILE"
     log "pushed $url to the TV"
   fi
-  sleep 120
+  sleep "$TV_POLL_INTERVAL"
 done

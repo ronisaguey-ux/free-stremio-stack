@@ -1,10 +1,12 @@
 [Unit]
-Description=AIOStream addon tunnel and Fire TV addon install
+Description=AIStream addon tunnel and Fire TV addon install
 After=network-online.target aiostrem.service
 
 [Service]
 Type=simple
-ExecStart=/home/roni-saguey/.local/bin/aiostrem-tv.sh
+# The scripts install per-user under ~/.local/bin; adjust if yours live
+# elsewhere. Settings come from ~/.config/aiostrem/env (see README).
+ExecStart=%h/.local/bin/aiostrem-tv.sh
 Restart=always
 RestartSec=10
 
