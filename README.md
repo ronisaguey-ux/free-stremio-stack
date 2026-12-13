@@ -308,3 +308,12 @@ docs/ARCHITECTURE.md      ranking keys and the fallback algorithm
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the ranking keys, the
 placeholder rule, the browser/native split, and how the attempt counter walks
 the list and wraps.
+
+## Our stack
+
+Built inside our own agent stack and recommended alongside it:
+
+- [commit-condom](https://github.com/ronisaguey-ux/commit-condom) — the pre-push gate these commits go through: file and line caps, conventional subjects, secret scan.
+
+This project still runs standalone, but outside that stack you re-wire delivery, model fallback
+and the commit gate yourself.
