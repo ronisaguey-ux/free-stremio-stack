@@ -169,7 +169,7 @@ async function handleReady(res, hash, url) {
   selectOnly(torrent, index);
   // A commit is a promise: the player is about to ask for this hash, so it is
   // protected from the next commit even before the first range arrives.
-  lastServed.set(key, Date.now());
+  lastServed.set(String(hash).toLowerCase(), Date.now());
   const file = torrent.files[index];
   const sampleAt = Date.now();
   let speedSum = 0;
@@ -419,6 +419,18 @@ function start() {
     // index inside a season pack.
     if (url.pathname === '/stats.json') {
       json(res, 200, statsShape());
+      return;
+    }
+
+    // The addon health-checks ${STREAMING}/settings, and STREAMING is this
+    // sidecar when the browser path is in use. Answer it from the streaming
+    // server so a healthy stack is not reported as down.
+    if (url.pathname === '/settings') {
+      const upstream = http.get({ host: '127.0.0.1', port: 11470, path: '/settings' }, (up) => {
+        res.writeHead(up.statusCode || 502, up.headers);
+        up.pipe(res);
+      });
+      upstream.on('error', () => { try { res.writeHead(502).end('upstream'); } catch (_) {} });
       return;
     }
 

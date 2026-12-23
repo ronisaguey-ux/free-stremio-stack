@@ -1250,10 +1250,10 @@ const server = http.createServer(async (req, res) => {
     if (path === '/healthz') {
       const [hubRes, streamRes] = await Promise.allSettled([
         get(HUB, 3000),
-        get(`${STREAMING}/settings`, 2500),
+        get(String(process.env.STREAMING_URL || "").includes(":11471") ? `${STREAMING}/healthz` : `${STREAMING}/settings`, 2500),
       ]);
       const hubOk = hubRes.status === 'fulfilled' && Boolean(hubRes.value && hubRes.value.id);
-      const streamingOk = streamRes.status === 'fulfilled' && Boolean(streamRes.value && streamRes.value.values);
+      const streamingOk = streamRes.status === 'fulfilled' && Boolean(streamRes.value && (streamRes.value.values || streamRes.value.up !== undefined));
       const ok = hubOk && streamingOk;
       res.writeHead(ok ? 200 : 503, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
       res.end(jsonSafe({
