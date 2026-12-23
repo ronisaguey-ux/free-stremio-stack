@@ -56,6 +56,22 @@ STREAMING_URL="http://<host>:11470" \
 `aiostrem.service`, enables it, and prints the manifest URL to install. Node 18+
 is the only requirement — the addon has no dependencies.
 
+### WebTorrent sidecar (browser streaming on :11471)
+
+The browser path (`STREAMING_PUBLIC_BROWSER`) is served by the sidecar in
+`deploy/wt-stream.js`, not by the Stremio streaming server:
+
+```bash
+sudo mkdir -p /opt/wt-test && sudo cp deploy/wt-stream.js /opt/wt-test/
+cd /opt/wt-test && sudo npm init -y && sudo npm install webtorrent@1.9.7
+sudo cp deploy/wt-stream.service /etc/systemd/system/
+sudo systemctl enable --now wt-stream.service
+curl -s http://127.0.0.1:11471/healthz   # {"up":...,"torrents":[...]}
+```
+
+Pin `webtorrent@1.9.7` on Node 18: 3.x loads a native dependency that
+segfaults on import (verified on mastercrust, 2026-12-22).
+
 ### Getting `HUB_URL`
 
 1. Open `http://<host>:3817/stremio/configure`.
