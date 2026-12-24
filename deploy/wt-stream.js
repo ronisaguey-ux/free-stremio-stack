@@ -34,27 +34,59 @@ const started = Date.now();
 
 function getTorrent(hash, budgetMs) {
   const key = String(hash).toLowerCase();
-  if (torrents.has(key)) return Promise.resolve(torrents.get(key));
+  const cached = torrents.get(key);
+  // fs-chunk-store destroys a torrent when a write fails (disk full, bad piece)
+  // and _destroy empties torrent.files while the map still holds the object. A
+  // dead torrent answers every request with 404 "no such file", so it must be
+  // replaced instead of returned.
+  if (cached && !cached.destroyed && cached.files && cached.files.length) return Promise.resolve(cached);
+  if (cached) torrents.delete(key);
   if (pending.has(key)) return pending.get(key);
+  // Any dead torrent of this hash left inside the client makes client.add
+  // refuse the fresh one as a duplicate, so evict it before adding.
+  for (const old of [...client.torrents]) {
+    if (old.infoHash === key && (old.destroyed || !old.files || !old.files.length)) {
+      try { client.remove(key, { destroyStore: true }); } catch (_) {}
+    }
+  }
   const budget = Math.max(1000, Math.min(Number(budgetMs) || 30000, 60000));
   const promise = new Promise((resolve, reject) => {
     const torrent = client.add(key, { announce: TRACKERS });
-    const timer = setTimeout(() => {
-      pending.delete(key);
-      reject(new Error('no metadata yet'));
-    }, budget);
-    const done = (err) => {
-      clearTimeout(timer);
-      pending.delete(key);
-      if (err) reject(err);
-      else resolve(torrent);
+    let settled = false;
+    let timer = null;
+    const cleanup = () => { if (timer) clearTimeout(timer); pending.delete(key); };
+    const drop = () => {
+      if (torrents.get(key) === torrent) torrents.delete(key);
+      try { client.remove(key, { destroyStore: true }); } catch (_) {}
     };
+    const fail = (err) => {
+      drop();
+      if (settled) return;
+      settled = true;
+      if (String(err && err.message).includes('Cannot add duplicate torrent')) {
+        // An older dead torrent of this hash is still in the client; evict it
+        // and let the caller retry into a clean slot.
+        try { client.remove(key, { destroyStore: true }); } catch (_) {}
+      }
+      cleanup();
+      reject(err);
+    };
+    timer = setTimeout(() => fail(new Error('no metadata yet')), budget);
     torrent.on('metadata', () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       torrents.set(key, torrent);
       console.log(`metadata ${key} files=${torrent.files.length} peers=${torrent.numPeers}`);
-      done(null);
+      resolve(torrent);
     });
-    torrent.on('error', (err) => done(err));
+    torrent.on('error', (err) => {
+      console.log(`torrent error ${key.slice(0, 8)}: ${err && err.message}`);
+      fail(err);
+    });
+    torrent.on('close', () => {
+      if (torrents.get(key) === torrent) torrents.delete(key);
+    });
   });
   pending.set(key, promise);
   return promise;
@@ -297,7 +329,7 @@ async function handleCommit(res, url, hash) {
       continue;
     }
     try {
-      client.remove(other, { destroyStore: false });
+      client.remove(other, { destroyStore: true });
       torrents.delete(other);
       lastServed.delete(other);
       console.log(`commit ${key.slice(0, 8)}: dropped ${other.slice(0, 8)}`);
@@ -394,8 +426,25 @@ async function handleFile(req, res, hash, index) {
   stream.pipe(res);
 }
 
+const IDLE_EVICT_MS = 10 * 60 * 1000;
+const IDLE_SWEEP_MS = 60 * 1000;
+
 function start() {
   client = new WebTorrent();
+  // PICK_FAST never calls /commit, so eviction on commit alone lets every
+  // streamed title sit in /tmp/webtorrent until the disk fills and every write
+  // starts failing. Sweep idle torrents here and delete their store.
+  setInterval(() => {
+    for (const [hash, torrent] of [...torrents.entries()]) {
+      if (pending.has(hash)) continue;
+      const servedAt = lastServed.get(hash) || 0;
+      if (Date.now() - servedAt < IDLE_EVICT_MS) continue;
+      try { client.remove(hash, { destroyStore: true }); } catch (_) {}
+      torrents.delete(hash);
+      lastServed.delete(hash);
+      console.log(`idle ${hash.slice(0, 8)}: dropped`);
+    }
+  }, IDLE_SWEEP_MS).unref();
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x');
