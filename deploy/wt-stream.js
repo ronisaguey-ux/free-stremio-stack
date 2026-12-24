@@ -138,12 +138,18 @@ function pickIndex(torrent, idx, id) {
 }
 
 function selectOnly(torrent, index) {
-  torrent.files.forEach((file, i) => {
-    try {
-      if (i === index) file.select();
-      else file.deselect();
-    } catch (_) {}
-  });
+  const files = torrent.files || [];
+  const want = files[index];
+  // A fresh torrent is born with the whole pack selected at low priority. That
+  // selection still pulls every other episode while one stream plays and takes
+  // the peer slots the episode being read needs. Drop every low-priority
+  // selection, keep the priority-1 read windows streams registered.
+  for (const sel of [...(torrent._selections || [])]) {
+    if (sel.priority !== 0) continue;
+    try { torrent.deselect(sel.from, sel.to, sel.priority); } catch (_) {}
+  }
+  if (!want) return;
+  try { want.select(); } catch (_) {}
 }
 
 function bufferedOf(torrent, index) {
