@@ -214,7 +214,7 @@ async function handleReady(res, hash, url) {
   const began = Date.now();
   let torrent;
   try {
-    torrent = await getTorrent(hash, budget);
+    torrent = await getTorrent(hash, budget, requestTrackers(url));
   } catch (err) {
     json(res, 503, { ok: false, hash: String(hash).toLowerCase(), error: String(err.message || err) });
     return;
