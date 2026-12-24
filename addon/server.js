@@ -1367,6 +1367,27 @@ const server = http.createServer(async (req, res) => {
           }
         }
       }
+      // PICK_FAST: answer with the best-ranked source on the spot, skipping the
+      // probe. The row carries the engine URL, never a raw infoHash: an infoHash
+      // makes the player's own engine join the swarm, which is how a Fire TV
+      // hangs on a play button while the sidecar already holds the file.
+      if (!live && process.env.PICK_FAST === "1" && list.length) {
+        const fastTop = [...list].sort(better)[0];
+        const fastLabel = `${ADDON_NAME} · ${(fastTop.name || "").replace(/^\[[^\]]*\]\s*/, "").slice(0, 28)}`;
+        console.log(`pick-fast ${cacheKey}: ${fastTop.name || ""} ${fastTop.title || ""}`);
+        const fastIdx = Number.isInteger(fastTop.fileIdx) ? fastTop.fileIdx : await fileIndexFor(fastTop.infoHash, id);
+        const fastRow = fastTop.url
+          ? { name: ADDON_NAME, title: fastLabel, url: fastTop.url }
+          : {
+            name: ADDON_NAME,
+            title: fastLabel,
+            url: withTrackers(`${resolveEngineBase()}/${fastTop.infoHash}/${fastIdx}`, fastTop),
+            behaviorHints: { ...(fastTop.behaviorHints || {}), notWebReady: false, bingeGroup: "aiostre-am" },
+          };
+        res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
+        res.end(jsonSafe({ streams: [fastRow] }));
+        return;
+      }
       if (!live && String(process.env.STREAMING_URL || "").includes(":11471")) {
         const picks = [];
         for (let step = 0; step < Math.min(list.length, 6); step += 1) {

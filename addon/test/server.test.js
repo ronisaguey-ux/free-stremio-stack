@@ -421,3 +421,44 @@ test('/stream skips a source whose video track cannot be decoded even when it ra
     },
   );
 });
+
+test('pick-fast hands the sidecar URL, never a raw infoHash, so the player cannot hang', async () => {
+  const hash = '7'.repeat(40);
+  await withMockStack(
+    {
+      hub: (req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          streams: [
+            {
+              name: '[P2P] Torrentio 720p',
+              title: 'Future.Man.S02E12.720p.RGzsRutracker',
+              description: '\ud83d\udc65 2',
+              infoHash: hash,
+              fileIdx: 11,
+              behaviorHints: { filename: 'Future.Man.S02E12.720p.RGzsRutracker.mkv' },
+            },
+          ],
+        }));
+      },
+      streaming: (req, res) => {
+        res.writeHead(500);
+        res.end();
+      },
+    },
+    { PICK_FAST: '1' },
+    async ({ addonUrl }) => {
+      const res = await fetchJson(`${addonUrl}/stream/series/tt4975856%3A2%3A12.json`);
+      assert.equal(res.status, 200);
+      assert.equal(res.body.streams.length, 1);
+      const row = res.body.streams[0];
+      assert.equal(row.infoHash, undefined, 'a raw infoHash makes the player engine spin forever');
+      assert.ok(
+        row.url.startsWith(`http://192.168.86.37:11470/${hash}/11`),
+        row.url,
+      );
+      assert.match(row.url, /\?tr=udp%3A%2F%2Ftracker\.opentrackr\.org/);
+      assert.equal(row.behaviorHints.filename, 'Future.Man.S02E12.720p.RGzsRutracker.mkv');
+    },
+  );
+});
