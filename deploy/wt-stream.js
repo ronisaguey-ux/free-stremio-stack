@@ -32,7 +32,22 @@ const pending = new Map();
 const lastServed = new Map();
 const started = Date.now();
 
-function getTorrent(hash, budgetMs) {
+// Trackers the addon puts in the stream URL (the Torrentio list, including
+// the release's own tracker). They are the peers that actually hold the pack;
+// the built-in list alone often finds two.
+function requestTrackers(url) {
+  const out = [];
+  const raw = url && url.searchParams ? url.searchParams.getAll('tr') : [];
+  for (const entry of raw) {
+    for (const part of String(entry).split(',')) {
+      const tracker = part.trim();
+      if (/^(https?|udp|wss?):\/\//i.test(tracker)) out.push(tracker);
+    }
+  }
+  return out;
+}
+
+function getTorrent(hash, budgetMs, extraTrackers) {
   const key = String(hash).toLowerCase();
   const cached = torrents.get(key);
   // fs-chunk-store destroys a torrent when a write fails (disk full, bad piece)
@@ -50,8 +65,9 @@ function getTorrent(hash, budgetMs) {
     }
   }
   const budget = Math.max(1000, Math.min(Number(budgetMs) || 30000, 60000));
+  const announce = [...new Set([...(extraTrackers || []), ...TRACKERS])];
   const promise = new Promise((resolve, reject) => {
-    const torrent = client.add(key, { announce: TRACKERS });
+    const torrent = client.add(key, { announce });
     let settled = false;
     let timer = null;
     const cleanup = () => { if (timer) clearTimeout(timer); pending.delete(key); };
@@ -382,11 +398,11 @@ async function handleCommit(res, url, hash) {
   });
 }
 
-async function handleFile(req, res, hash, index) {
+async function handleFile(req, res, hash, index, url) {
   lastServed.set(String(hash).toLowerCase(), Date.now());
   let torrent;
   try {
-    torrent = await getTorrent(hash, 30000);
+    torrent = await getTorrent(hash, 30000, requestTrackers(url));
   } catch (err) {
     res.writeHead(503, { 'content-type': 'text/plain' }).end(String(err.message || err));
     return;
@@ -509,7 +525,7 @@ function start() {
       res.writeHead(400).end('bad hash');
       return;
     }
-    await handleFile(req, res, hash.toLowerCase(), index);
+    await handleFile(req, res, hash.toLowerCase(), index, url);
   });
 
   server.listen(PORT, '0.0.0.0', () => console.log(`webtorrent streamer on :${PORT}`));
