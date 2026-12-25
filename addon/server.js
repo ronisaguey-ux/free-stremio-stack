@@ -40,12 +40,16 @@ const DEFAULT_TRACKERS = [
 
 // A bare `/<hash>/<file>` URL carries no tracker, so the engine only sees the
 // peers it stumbles on. Every play URL leaves here with a tracker list.
-function withTrackers(url, stream) {
-  if (!url || url.includes("?tr=")) return url;
+function streamTrackers(stream) {
   const own = ((stream && stream.sources) || [])
     .filter((source) => typeof source === "string" && source.startsWith("tracker:"))
     .map((source) => source.slice(8));
-  const list = own.length ? own : DEFAULT_TRACKERS;
+  return own.length ? own : DEFAULT_TRACKERS;
+}
+
+function withTrackers(url, stream) {
+  if (!url || url.includes("?tr=")) return url;
+  const list = streamTrackers(stream);
   return list.length ? `${url}?tr=${encodeURIComponent(list.join(","))}` : url;
 }
 
@@ -1190,9 +1194,10 @@ function playableContainer(name) {
   return !UNPLAYABLE_CONTAINER.test(String(name || ""));
 }
 
-function probeSwarm(hashes, indexes, id) {
+function probeSwarm(hashes, indexes, id, budgetMs) {
   return new Promise((resolve) => {
-    const query = `?ms=14000&hashes=${hashes.join(",")}&idx=${indexes.join(",")}&id=${encodeURIComponent(id || "")}`;
+    const ms = Number(budgetMs) || 14000;
+    const query = `?ms=${ms}&hashes=${hashes.join(",")}&idx=${indexes.join(",")}&id=${encodeURIComponent(id || "")}`;
     const req = http.get(`${STREAMING}/probe${query}`, { timeout: 26000 }, (res) => {
       let body = "";
       res.setEncoding("utf8");
@@ -1367,23 +1372,81 @@ const server = http.createServer(async (req, res) => {
           }
         }
       }
-      // PICK_FAST: answer with the best-ranked source on the spot, skipping the
-      // probe. The row carries the engine URL, never a raw infoHash: an infoHash
-      // makes the player's own engine join the swarm, which is how a Fire TV
-      // hangs on a play button while the sidecar already holds the file.
+      // PICK_FAST: hand the panel the best-ranked source as a plain torrent
+      // stream, so its own engine joins the swarm directly - no sidecar hop, no
+      // option list. Ranking alone only guesses at speed: a 1080p source with
+      // three peers plays for ten seconds and then starves. Measure the top few
+      // swarms first and hand over the one that actually delivers the bitrate
+      // the file needs.
       if (!live && process.env.PICK_FAST === "1" && list.length) {
-        const fastTop = [...list].sort(better)[0];
-        const fastLabel = `${ADDON_NAME} · ${(fastTop.name || "").replace(/^\[[^\]]*\]\s*/, "").slice(0, 28)}`;
-        console.log(`pick-fast ${cacheKey}: ${fastTop.name || ""} ${fastTop.title || ""}`);
-        const fastIdx = Number.isInteger(fastTop.fileIdx) ? fastTop.fileIdx : await fileIndexFor(fastTop.infoHash, id);
-        const fastRow = fastTop.url
-          ? { name: ADDON_NAME, title: fastLabel, url: fastTop.url }
+        const ranked = [...list].sort(better);
+        const fastTop = ranked[0];
+        let chosen = fastTop;
+        let chosenIdx = Number.isInteger(fastTop.fileIdx) ? fastTop.fileIdx : await fileIndexFor(fastTop.infoHash, id);
+        let chosenNote = "ranked";
+        if (!fastTop.url && fastTop.infoHash && String(process.env.STREAMING_URL || "").includes(":11471")) {
+          const candidates = ranked.filter((row) => row && row.infoHash && !row.url).slice(0, 4);
+          const probed = await probeSwarm(
+            candidates.map((row) => String(row.infoHash).toLowerCase()),
+            candidates.map((row) => (Number.isInteger(row.fileIdx) ? row.fileIdx : "")),
+            id,
+            6000,
+          ).catch(() => null);
+          const rows = (probed && probed.rows) || [];
+          const assumedSeconds = type === "series" ? 2700 : 6600;
+          // Pick by measured headroom over the bitrate the file demands, not by
+          // release quality. When every swarm is under the line, the one closest
+          // to it still beats falling back to the highest-ranked 1080p that
+          // starves every ten seconds.
+          const usable = [];
+          rows.forEach((row, k) => {
+            const candidate = candidates[k];
+            if (!candidate || !row || !row.ok || !row.length || !playableContainer(row.name)) return;
+            const needed = (row.length * 8) / (assumedSeconds * 1e6);
+            const headroom = Number(row.mbps || 0) / Math.max(0.25, needed);
+            usable.push({ candidate, row, headroom, needed });
+          });
+          usable.sort((a, b) => b.headroom - a.headroom);
+          const best = usable[0] || null;
+          if (best) {
+            chosen = best.candidate;
+            chosenIdx = Number.isInteger(best.row.idx) ? best.row.idx : chosenIdx;
+            chosenNote = `${best.row.mbps}Mbps for ${best.needed.toFixed(2)}Mbps needed`;
+            chosen = { ...best.candidate, pickedIdx: chosenIdx, pickedLength: best.row.length, pickedFilename: best.row.name, pickedMbps: best.row.mbps, pickedNeeded: best.needed };
+          }
+        }
+        const fastLabel = `${ADDON_NAME} · ${(chosen.name || "").replace(/^\[[^\]]*\]\s*/, "").slice(0, 28)}`;
+        console.log(`pick-fast ${cacheKey}: ${chosen.name || ""} ${chosen.title || ""} (${chosenNote})`);
+        const fastRow = chosen.url
+          ? { name: ADDON_NAME, title: fastLabel, url: chosen.url }
           : {
             name: ADDON_NAME,
             title: fastLabel,
-            url: withTrackers(`${resolveEngineBase()}/${fastTop.infoHash}/${fastIdx}`, fastTop),
-            behaviorHints: { ...(fastTop.behaviorHints || {}), notWebReady: false, bingeGroup: "aiostre-am" },
+            url: withTrackers(`${resolveEngineBase()}/${chosen.infoHash}/${chosenIdx}`, chosen),
+            behaviorHints: { ...(chosen.behaviorHints || {}), notWebReady: false, bingeGroup: "aiostre-am" },
           };
+        // Commit the chosen sidecar torrent in the background: it drops the
+        // other probed swarms (they would keep taking peers), selects the right
+        // file and buffers a cushion before the player's first range request.
+        if (!chosen.url && chosen.infoHash) {
+          const commitQs = `?ms=25000&mb=8&idx=${chosenIdx}&id=${encodeURIComponent(id)}&tr=${encodeURIComponent(streamTrackers(chosen).join(","))}`;
+          const warm = http.get(`${STREAMING}/commit/${String(chosen.infoHash).toLowerCase()}${commitQs}`, (r) => r.resume());
+          warm.on("error", () => {});
+          warm.setTimeout(30000, () => warm.destroy());
+          // Pin the pick so a second /stream request for the same episode (the
+          // panel asks again when it retries or opens the item) hands back the
+          // same URL instead of re-probing and switching sources mid-playback.
+          streamChoice.set(cacheKey, {
+            hash: String(chosen.infoHash).toLowerCase(),
+            idx: chosenIdx,
+            cachedAt: Date.now(),
+            mbps: chosen.pickedMbps || 0,
+            filename: chosen.pickedFilename || "",
+            size: chosen.pickedLength || 0,
+            releaseName: String(chosen.name || ""),
+            releaseTitle: [chosen.title, chosen.description].filter(Boolean).join(" "),
+          });
+        }
         res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
         res.end(jsonSafe({ streams: [fastRow] }));
         return;
@@ -1524,7 +1587,7 @@ console.log(`no live source for ${cacheKey} (${list.length} candidates) - handin
       }
       // A public indexer names the file itself (`fileIdx: 15` for S01E16); the engine
       // file list is empty until metadata loads, so asking it first would play episode 1.
-      const fileAt = Number.isInteger(top.fileIdx) ? top.fileIdx : (hash ? await fileIndexFor(hash, id) : 0);
+      const fileAt = Number.isInteger(live && live.idx) ? live.idx : Number.isInteger(top.fileIdx) ? top.fileIdx : (hash ? await fileIndexFor(hash, id) : 0);
       const streams = [{
         ...(hash ? {} : top),
         name: ADDON_NAME,

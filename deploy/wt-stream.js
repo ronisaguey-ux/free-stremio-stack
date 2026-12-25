@@ -351,7 +351,9 @@ async function handleCommit(res, url, hash) {
       continue;
     }
     try {
-      client.remove(other, { destroyStore: true });
+      // Keep the on-disk store: a swarm switch or an episode rewatch must not
+      // wipe pieces that are already cached (the store is reused on re-add).
+      client.remove(other, { destroyStore: false });
       torrents.delete(other);
       lastServed.delete(other);
       console.log(`commit ${key.slice(0, 8)}: dropped ${other.slice(0, 8)}`);
@@ -405,6 +407,7 @@ async function handleCommit(res, url, hash) {
 }
 
 async function handleFile(req, res, hash, index, url) {
+  const began = Date.now();
   lastServed.set(String(hash).toLowerCase(), Date.now());
   let torrent;
   try {
@@ -450,6 +453,17 @@ async function handleFile(req, res, hash, index, url) {
     try { res.destroy(); } catch (_) {}
   });
   res.on('close', () => { try { stream.destroy(); } catch (_) {} });
+  // One journal line per range request: which file, what slice, how long until
+  // the first byte, and how many bytes actually made it to the player.
+  let sent = 0;
+  let firstByteMs = -1;
+  stream.on('data', (chunk) => {
+    if (firstByteMs < 0) firstByteMs = Date.now() - began;
+    sent += chunk.length;
+  });
+  res.on('finish', () => {
+    console.log(`serve ${String(hash).toLowerCase().slice(0, 8)}/${index} ${range || 'full'} bytes=${sent} firstByteMs=${firstByteMs} ms=${Date.now() - began} ip=${String(req.socket && req.socket.remoteAddress || '').replace('::ffff:', '')}`);
+  });
   stream.pipe(res);
 }
 
@@ -466,7 +480,7 @@ function start() {
       if (pending.has(hash)) continue;
       const servedAt = lastServed.get(hash) || 0;
       if (Date.now() - servedAt < IDLE_EVICT_MS) continue;
-      try { client.remove(hash, { destroyStore: true }); } catch (_) {}
+      try { client.remove(hash, { destroyStore: false }); } catch (_) {}
       torrents.delete(hash);
       lastServed.delete(hash);
       console.log(`idle ${hash.slice(0, 8)}: dropped`);
