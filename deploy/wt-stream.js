@@ -34,6 +34,9 @@ const lastServed = new Map();
 // background probe (the health canary asks /stream every 10 minutes) commits a
 // different torrent, and dropping the one with an open reader stalls the show.
 const active = new Map();
+// hash -> ms of the last range request that ended with zero bytes served. A
+// stalled source is the one the player errored on; the addon must not reuse it.
+const stalls = new Map();
 const started = Date.now();
 
 // Trackers the addon puts in the stream URL (the Torrentio list, including
@@ -184,6 +187,9 @@ function statsShape() {
   for (const [hash, torrent] of torrents) {
     out[hash] = {
       peers: torrent.numPeers,
+      progress: Number(torrent.progress.toFixed(5)),
+      downloaded: Number(torrent.downloaded || 0),
+      stalledAt: Number(stalls.get(hash) || 0),
       wires: torrent.wires.map((wire) => ({ downSpeed: wire.downloadSpeed ? wire.downloadSpeed() : 0 })),
       files: torrent.files.map((file) => ({ name: file.name, length: file.length })),
     };
@@ -269,61 +275,91 @@ async function handleProbe(res, url) {
     return;
   }
   const began = Date.now();
-  const loaded = await Promise.all(hashes.map((hash) => getTorrent(hash, budget).catch(() => null)));
+  // A fresh torrent needs longer than the slice measurement itself to fetch its
+  // metadata; timing it out here turns every candidate into a zero row.
+  const loadBudget = Math.max(budget, 10000);
+  const loaded = await Promise.all(hashes.map((hash) => getTorrent(hash, loadBudget).catch(() => null)));
   const indexFor = (torrent, k) => {
     const raw = idxList[k];
     const idx = raw === '' || raw === undefined ? null : Number(raw);
     return pickIndex(torrent, idx, id);
   };
+  const indices = loaded.map((torrent, k) => (torrent ? indexFor(torrent, k) : null));
   loaded.forEach((torrent, k) => {
     if (!torrent) return;
-    selectOnly(torrent, indexFor(torrent, k));
+    selectOnly(torrent, indices[k]);
   });
-  await new Promise((resolve) => setTimeout(resolve, 800));
-  // Per-interval deltas, then the median. A torrent that has just been added
-  // reports one burst of already-counted bytes, and an average over the window
-  // turns that burst into a throughput no pipe could carry — the gate then
-  // trusts a source that stalls. The median ignores the burst.
-  const samples = loaded.map(() => []);
-  let last = loaded.map((torrent) => (torrent ? Number(torrent.downloaded || 0) : 0));
-  const windowMs = Math.max(4000, Math.min(8000, budget - (Date.now() - began)));
-  const sampleAt = Date.now();
-  const tick = 500;
-  const ticks = Math.max(2, Math.floor(windowMs / tick));
-  for (let step = 0; step < ticks; step += 1) {
-    await new Promise((resolve) => setTimeout(resolve, tick));
-    loaded.forEach((torrent, k) => {
-      if (!torrent) return;
-      const now = Number(torrent.downloaded || 0);
-      samples[k].push(Math.max(0, now - last[k]));
-      last[k] = now;
-    });
-  }
-  const seconds = Math.max(1, (Date.now() - sampleAt) / 1000);
-  const median = (values) => {
-    if (!values.length) return 0;
-    const sorted = [...values].sort((a, b) => a - b);
-    return sorted[Math.floor(sorted.length / 2)];
-  };
-  const rows = loaded.map((torrent, k) => {
-    if (!torrent) return { hash: hashes[k], ok: false, mbps: 0 };
-    const index = indexFor(torrent, k);
-    const file = torrent.files[index];
-    // Drop the first quarter of the window: a torrent that was just added has
-    // no peers yet, and those zero ticks drag the median of a fast swarm down.
-    const steady = samples[k].slice(Math.floor(samples[k].length / 4));
-    const delta = median(steady) * (1000 / tick);
-    return {
-      hash: hashes[k],
-      ok: true,
-      idx: index,
-      name: file ? file.name : null,
-      length: file ? Number(file.length) : 0,
-      peers: torrent.numPeers,
-      mbps: Number(((delta * 8) / 1e6).toFixed(2)),
+  await new Promise((resolve) => setTimeout(resolve, 600));
+
+  // Read slices through the same HTTP handler the player hits. A swarm that
+  // answers the header but cannot deliver a mid-file piece is exactly the
+  // source that plays for ten seconds and stalls, so measure what the player
+  // will read, not what the torrent counter happens to add.
+  const fetchSlice = (hash, idx, start, length, timeoutMs) => new Promise((resolve) => {
+    const t0 = Date.now();
+    let bytes = 0;
+    let firstByteMs = -1;
+    let settled = false;
+    const finish = (full) => {
+      if (settled) return;
+      settled = true;
+      try { req.destroy(); } catch (_) {}
+      resolve({ bytes, firstByteMs, ms: Date.now() - t0, full });
     };
+    const req = http.get({
+      host: '127.0.0.1',
+      port: PORT,
+      path: `/${hash}/${idx}`,
+      headers: { Range: `bytes=${start}-${start + length - 1}`, 'user-agent': 'wt-probe' },
+      timeout: timeoutMs,
+    }, (resp) => {
+      if (resp.statusCode >= 400) { resp.resume(); finish(false); return; }
+      resp.on('data', (chunk) => {
+        if (firstByteMs < 0) firstByteMs = Date.now() - t0;
+        bytes += chunk.length;
+        if (bytes >= length) finish(true);
+      });
+      resp.on('end', () => finish(bytes >= length));
+      resp.on('error', () => finish(false));
+    });
+    req.on('timeout', () => finish(false));
+    req.on('error', () => finish(false));
+    setTimeout(() => finish(false), timeoutMs + 200).unref();
   });
-  json(res, 200, { ok: true, seconds: Number(seconds.toFixed(1)), rows });
+
+  const perCandidateMs = Math.max(1800, Math.min(4000, budget - (Date.now() - began) - 900));
+  const rows = await Promise.all(loaded.map(async (torrent, k) => {
+    const hash = hashes[k];
+    if (!torrent) return { hash, ok: false, mbps: 0 };
+    const index = indices[k];
+    const file = torrent.files[index];
+    const length = file ? Number(file.length) : 0;
+    if (!file || !length) return { hash, ok: false, idx: index, mbps: 0 };
+    const sliceLen = Math.min(512 * 1024, length);
+    // A slice at the start plus one tens of megabytes in: the Fire TV buffers
+    // and seeks at offsets like 62 MB, and that is where a starving swarm dies.
+    const midStart = Math.min(Math.max(0, Math.floor(length * 0.1)), 64 * 1024 * 1024);
+    const midLen = Math.max(1, Math.min(sliceLen, length - midStart));
+    const tests = [fetchSlice(hash, index, 0, sliceLen, perCandidateMs)];
+    if (midStart + midLen > sliceLen) tests.push(fetchSlice(hash, index, midStart, midLen, perCandidateMs));
+    const results = await Promise.all(tests);
+    const totalBytes = results.reduce((sum, r) => sum + r.bytes, 0);
+    const elapsedMs = Math.max(1, ...results.map((r) => r.ms));
+    const ok = results.every((r) => r.full) && totalBytes > 0;
+    const mbps = Number((((totalBytes * 8) / (elapsedMs / 1000)) / 1e6).toFixed(2));
+    return {
+      hash,
+      ok,
+      idx: index,
+      name: file.name,
+      length,
+      peers: torrent.numPeers,
+      progress: Number(torrent.progress.toFixed(5)),
+      mbps,
+    };
+  }));
+  console.log(`probe ${rows.map((r) => `${String(r.hash).slice(0, 8)}/${r.idx} ${r.ok ? 'ok' : 'fail'} ${r.mbps}Mbps`).join(' ')}`);
+  json(res, 200, { ok: true, seconds: Number(((Date.now() - began) / 1000).toFixed(1)), rows });
 }
 
 // Commit to one source: drop every other torrent so the whole pipe feeds this
@@ -423,7 +459,11 @@ async function handleCommit(res, url, hash) {
 
 async function handleFile(req, res, hash, index, url) {
   const began = Date.now();
-  lastServed.set(String(hash).toLowerCase(), Date.now());
+  const isProbe = String(req.headers['user-agent'] || '') === 'wt-probe';
+  if (!isProbe) {
+    console.log(`req ${String(hash).toLowerCase().slice(0, 8)}/${index} ${req.headers.range || 'full'} ua=${String(req.headers['user-agent'] || '').slice(0, 24)} ip=${String((req.socket && req.socket.remoteAddress) || '').replace('::ffff:', '')}`);
+  }
+  if (!isProbe) lastServed.set(String(hash).toLowerCase(), Date.now());
   let torrent;
   try {
     torrent = await getTorrent(hash, 30000, requestTrackers(url));
@@ -446,7 +486,8 @@ async function handleFile(req, res, hash, index, url) {
   let stream;
   if (range) {
     const [fromRaw, toRaw] = String(range).replace('bytes=', '').split('-');
-    const from = Number(fromRaw || 0);
+    const suffix = !fromRaw && toRaw ? Number(toRaw) : 0;
+    const from = suffix ? Math.max(0, total - suffix) : Number(fromRaw || 0);
     // The player asks with an open range (bytes=N-) and keeps reading until the
     // response ends. Cutting that response at a fixed 4 MB makes the client
     // stall at every boundary to open the next one, which is the 10-second
@@ -476,18 +517,26 @@ async function handleFile(req, res, hash, index, url) {
     const n = (active.get(activeKey) || 1) - 1;
     if (n > 0) active.set(activeKey, n); else active.delete(activeKey);
   };
-  res.on('close', () => { release(); try { stream.destroy(); } catch (_) {} });
-  res.on('finish', () => release());
-  // One journal line per range request: which file, what slice, how long until
-  // the first byte, and how many bytes actually made it to the player.
+  // One journal line per request: which file, what slice, how long until the
+  // first byte, and how many bytes actually made it to the player.
   let sent = 0;
   let firstByteMs = -1;
   stream.on('data', (chunk) => {
     if (firstByteMs < 0) firstByteMs = Date.now() - began;
     sent += chunk.length;
   });
+  res.on('close', () => {
+    release();
+    try { stream.destroy(); } catch (_) {}
+    if (!res.writableEnded) {
+      if (sent === 0) stalls.set(activeKey, Date.now());
+      if (!isProbe) console.log(`abort ${String(hash).toLowerCase().slice(0, 8)}/${index} ${range || 'full'} sent=${sent} ms=${Date.now() - began}`);
+    }
+  });
+  res.on('finish', () => release());
   res.on('finish', () => {
-    console.log(`serve ${String(hash).toLowerCase().slice(0, 8)}/${index} ${range || 'full'} bytes=${sent} firstByteMs=${firstByteMs} ms=${Date.now() - began} ip=${String(req.socket && req.socket.remoteAddress || '').replace('::ffff:', '')}`);
+    if (sent > 0) stalls.delete(activeKey);
+    if (!isProbe) console.log(`serve ${String(hash).toLowerCase().slice(0, 8)}/${index} ${range || 'full'} bytes=${sent} firstByteMs=${firstByteMs} ms=${Date.now() - began} ip=${String(req.socket && req.socket.remoteAddress || '').replace('::ffff:', '')}`);
   });
   stream.pipe(res);
 }

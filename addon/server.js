@@ -1372,7 +1372,12 @@ const server = http.createServer(async (req, res) => {
         const stillIdx = list.findIndex((row) => (row.infoHash || '').toLowerCase() === cached.hash.toLowerCase());
         if (stillIdx >= 0) {
           const stats = await readStats();
-          if (stats && stats[cached.hash] && Number(stats[cached.hash].peers || 0) > 0) {
+          const st = stats && stats[cached.hash.toLowerCase()];
+          // Reuse a warm choice only while it is still delivering: a stall
+          // (range request ended with zero bytes) means the player errored on
+          // it, and handing it back again loops the same error.
+          const stalled = st ? Number(st.stalledAt || 0) > Number(cached.cachedAt || 0) : false;
+          if (st && Number(st.peers || 0) > 0 && !stalled) {
             live = { ...cached, at: stillIdx };
           }
         }
@@ -1406,7 +1411,7 @@ const server = http.createServer(async (req, res) => {
           const usable = [];
           rows.forEach((row, k) => {
             const candidate = candidates[k];
-            if (!candidate || !row || !row.ok || !row.length || !playableContainer(row.name)) return;
+            if (!candidate || !row || !(Number(row.mbps) > 0) || !row.length || !playableContainer(row.name)) return;
             const needed = (row.length * 8) / (assumedSeconds * 1e6);
             const headroom = Number(row.mbps || 0) / Math.max(0.25, needed);
             usable.push({ candidate, row, headroom, needed });
@@ -1416,7 +1421,7 @@ const server = http.createServer(async (req, res) => {
           if (best) {
             chosen = best.candidate;
             chosenIdx = Number.isInteger(best.row.idx) ? best.row.idx : chosenIdx;
-            chosenNote = `${best.row.mbps}Mbps for ${best.needed.toFixed(2)}Mbps needed`;
+            chosenNote = `${best.row.mbps}Mbps for ${best.needed.toFixed(2)}Mbps needed${best.row.ok ? "" : " partial"}`;
             chosen = { ...best.candidate, pickedIdx: chosenIdx, pickedLength: best.row.length, pickedFilename: best.row.name, pickedMbps: best.row.mbps, pickedNeeded: best.needed };
           }
         }
