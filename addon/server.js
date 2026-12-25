@@ -1346,6 +1346,11 @@ const server = http.createServer(async (req, res) => {
       const id = decodeId(streamMatch[2]);
       const uaStream = String(req.headers['user-agent'] || '');
       const isBrowser = /Chrome|Mozilla|Safari|Firefox/i.test(uaStream);
+      // The health canary curls this endpoint from 127.0.0.1 every 10 minutes.
+      // It only wants a stream row back: let it through the ranked path without
+      // probing or committing, because a probe commit drops the sidecar torrent
+      // the Fire TV is currently reading.
+      const loopbackProbe = /^(127\.|::1$|::ffff:127\.)/.test(String((req.socket && req.socket.remoteAddress) || ''));
       const rawList = await candidates(type, id, isBrowser);
       // Drop a candidate that names an AVI before it is ever warmed: a torrent
       // that only holds an AVI is one the player cannot decode.
@@ -1384,7 +1389,7 @@ const server = http.createServer(async (req, res) => {
         let chosen = fastTop;
         let chosenIdx = Number.isInteger(fastTop.fileIdx) ? fastTop.fileIdx : await fileIndexFor(fastTop.infoHash, id);
         let chosenNote = "ranked";
-        if (!fastTop.url && fastTop.infoHash && String(process.env.STREAMING_URL || "").includes(":11471")) {
+        if (!fastTop.url && fastTop.infoHash && !loopbackProbe && String(process.env.STREAMING_URL || "").includes(":11471")) {
           const candidates = ranked.filter((row) => row && row.infoHash && !row.url).slice(0, 4);
           const probed = await probeSwarm(
             candidates.map((row) => String(row.infoHash).toLowerCase()),
@@ -1428,7 +1433,7 @@ const server = http.createServer(async (req, res) => {
         // Commit the chosen sidecar torrent in the background: it drops the
         // other probed swarms (they would keep taking peers), selects the right
         // file and buffers a cushion before the player's first range request.
-        if (!chosen.url && chosen.infoHash) {
+        if (!chosen.url && chosen.infoHash && !loopbackProbe) {
           const commitQs = `?ms=25000&mb=8&idx=${chosenIdx}&id=${encodeURIComponent(id)}&tr=${encodeURIComponent(streamTrackers(chosen).join(","))}`;
           const warm = http.get(`${STREAMING}/commit/${String(chosen.infoHash).toLowerCase()}${commitQs}`, (r) => r.resume());
           warm.on("error", () => {});
@@ -1602,7 +1607,7 @@ console.log(`no live source for ${cacheKey} (${list.length} candidates) - handin
           ...((live && live.size) ? { videoSize: live.size } : {}),
         },
       }];
-      if (hash) keepWarm(hash, fileAt);
+      if (hash && !loopbackProbe) keepWarm(hash, fileAt);
       res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
       res.end(jsonSafe({ streams }));
       return;

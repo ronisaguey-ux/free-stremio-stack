@@ -30,6 +30,10 @@ const pending = new Map();
 // hash -> ms timestamp of the last range request. A torrent in this map recently
 // is being watched, and dropping it is a 503 on the socket the player holds.
 const lastServed = new Map();
+// hash -> number of open HTTP responses. A player reading a range holds one; a
+// background probe (the health canary asks /stream every 10 minutes) commits a
+// different torrent, and dropping the one with an open reader stalls the show.
+const active = new Map();
 const started = Date.now();
 
 // Trackers the addon puts in the stream URL (the Torrentio list, including
@@ -345,6 +349,10 @@ async function handleCommit(res, url, hash) {
   const IDLE_MS = 120000;
   for (const [other] of [...torrents.entries()]) {
     if (other === key) continue;
+    if ((active.get(other) || 0) > 0) {
+      console.log(`commit ${key.slice(0, 8)}: keeping ${other.slice(0, 8)} (active stream)`);
+      continue;
+    }
     const servedAt = lastServed.get(other) || 0;
     if (Date.now() - servedAt < IDLE_MS) {
       console.log(`commit ${key.slice(0, 8)}: keeping ${other.slice(0, 8)} (read ${Math.round((Date.now() - servedAt) / 1000)}s ago)`);
@@ -422,6 +430,8 @@ async function handleFile(req, res, hash, index, url) {
     return;
   }
   selectOnly(torrent, index);
+  const activeKey = String(hash).toLowerCase();
+  active.set(activeKey, (active.get(activeKey) || 0) + 1);
 
   const headers = { 'content-type': contentFor(file.name), 'accept-ranges': 'bytes' };
   const range = req.headers.range;
@@ -452,7 +462,15 @@ async function handleFile(req, res, hash, index, url) {
     console.log(`stream aborted ${hash}/${index}: ${err.code || err.message}`);
     try { res.destroy(); } catch (_) {}
   });
-  res.on('close', () => { try { stream.destroy(); } catch (_) {} });
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    const n = (active.get(activeKey) || 1) - 1;
+    if (n > 0) active.set(activeKey, n); else active.delete(activeKey);
+  };
+  res.on('close', () => { release(); try { stream.destroy(); } catch (_) {} });
+  res.on('finish', () => release());
   // One journal line per range request: which file, what slice, how long until
   // the first byte, and how many bytes actually made it to the player.
   let sent = 0;
@@ -478,6 +496,7 @@ function start() {
   setInterval(() => {
     for (const [hash, torrent] of [...torrents.entries()]) {
       if (pending.has(hash)) continue;
+      if ((active.get(hash) || 0) > 0) continue;
       const servedAt = lastServed.get(hash) || 0;
       if (Date.now() - servedAt < IDLE_EVICT_MS) continue;
       try { client.remove(hash, { destroyStore: false }); } catch (_) {}
