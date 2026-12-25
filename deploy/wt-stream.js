@@ -309,7 +309,10 @@ async function handleProbe(res, url) {
     if (!torrent) return { hash: hashes[k], ok: false, mbps: 0 };
     const index = indexFor(torrent, k);
     const file = torrent.files[index];
-    const delta = median(samples[k]) * (1000 / tick);
+    // Drop the first quarter of the window: a torrent that was just added has
+    // no peers yet, and those zero ticks drag the median of a fast swarm down.
+    const steady = samples[k].slice(Math.floor(samples[k].length / 4));
+    const delta = median(steady) * (1000 / tick);
     return {
       hash: hashes[k],
       ok: true,
@@ -317,7 +320,7 @@ async function handleProbe(res, url) {
       name: file ? file.name : null,
       length: file ? Number(file.length) : 0,
       peers: torrent.numPeers,
-      mbps: Number(((delta * 8) / (seconds * 1e6)).toFixed(2)),
+      mbps: Number(((delta * 8) / 1e6).toFixed(2)),
     };
   });
   json(res, 200, { ok: true, seconds: Number(seconds.toFixed(1)), rows });
@@ -334,6 +337,10 @@ async function handleCommit(res, url, hash) {
   const idx = idxParam === null || idxParam === '' ? null : Number(idxParam);
   const id = url.searchParams.get('id') || '';
   const key = String(hash).toLowerCase();
+  // A commit is a promise that the player is about to read this hash: pin it so
+  // the idle sweep does not drop the freshly chosen torrent a minute later,
+  // before the first range request arrives.
+  lastServed.set(key, Date.now());
   const began = Date.now();
   let torrent;
   try {
