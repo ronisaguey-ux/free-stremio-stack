@@ -427,7 +427,12 @@ async function handleFile(req, res, hash, index, url) {
   if (range) {
     const [fromRaw, toRaw] = String(range).replace('bytes=', '').split('-');
     const from = Number(fromRaw || 0);
-    const to = toRaw ? Math.min(Number(toRaw), total - 1) : Math.min(from + 4 * 1024 * 1024, total - 1);
+    // The player asks with an open range (bytes=N-) and keeps reading until the
+    // response ends. Cutting that response at a fixed 4 MB makes the client
+    // stall at every boundary to open the next one, which is the 10-second
+    // pause on a Fire TV. Serve the requested range to the end of the file and
+    // let HTTP back-pressure pace the read stream.
+    const to = toRaw ? Math.min(Number(toRaw), total - 1) : total - 1;
     headers['content-range'] = `bytes ${from}-${to}/${total}`;
     headers['content-length'] = to - from + 1;
     res.writeHead(206, headers);
